@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+import argparse
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+APP_NAME = "backuppi"
+CONFIG_DIR = Path.home() / ".config" / "backuppi"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+DUMP_DIR = Path.home() / "backuppi-dumped"
+DEFAULT_REMOTE_DIR = "backuppi"
+
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        return None
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(CONFIG_PATH, 0o600)
+
+
+def require_config():
+    cfg = load_config()
+    if not cfg:
+        print("No configuration found. Run: backuppi init")
+        sys.exit(1)
+    return cfg
+
+
+def prompt(text, default=None, required=True):
+    suffix = f" [{default}]" if default else ""
+    while True:
+        val = input(f"{text}{suffix}: ").strip()
+        if not val and default is not None:
+            return default
+        if val or not required:
+            return val
+        print("Value required.")
+
+
+def parse_time_ampm(s):
+    s = s.strip().upper().replace(" ", "")
+    m = re.match(r"^(\d{1,2}):(\d{2})(AM|PM)$", s)
+    if not m:
+        return None
+    h = int(m.group(1))
+    mi = int(m.group(2))
+    ap = m.group(3)
+    if h < 1 or h > 12 or mi < 0 or mi > 59:
+        return None
+    h24 = h % 12
+    if ap == "PM":
+        h24 += 12
+    return h24, mi, f"{h:02d}:{mi:02d} {ap}"
+
+
+def freq_label(freq):
+    return {1: "daily", 2: "weekly", 3: "monthly"}.get(freq, str(freq))
+
+
+def normalize_paths(raw):
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    out = []
+    for p in parts:
+        out.append(os.path.expanduser(p))
+    # de-duplicate while preserving order
+    seen = set()
+    res = []
+    for p in out:
+        if p not in seen:
+            seen.add(p)
+            res.append(p)
+    return res
+
+
+def confirm(prompt_text="Confirm? [y/N]: "):
+    ans = input(prompt_text).strip().lower()
+    return ans in ("y", "yes")
+
+
+def show_config(cfg):
+    print("Current configuration:")
+    print(f"  Server user : {cfg.get('user','')}")
+    print(f"  Server IP   : {cfg.get('host','')}")
+    print(f"  SSH key     : {cfg.get('ssh_key','')}")
+    print(f"  Paths       : {', '.join(cfg.get('paths', []))}")
+    t = cfg.get('time_display') or cfg.get('time', '')
+    print(f"  Time        : {t}")
+    print(f"  Frequency   : {freq_label(cfg.get('frequency'))}")
+    print(f"  Backup count: {cfg.get('backup_count', 0)}")
+    print(f"  Remote dir  : {cfg.get('remote_dir', DEFAULT_REMOTE_DIR)}")
+
+
+def cmd_init(args):
+    existing = load_config()
+    if existing and not args.force:
+        print("Configuration already exists.")
+        show_config(existing)
+        if not confirm("Reconfigure? [y/N]: "):
+            return
+    print("=== backuppi setup ===")
+    user = prompt("Server username")
+    host = prompt("Server IP/hostname")
+    ssh_key = prompt("SSH key path", default=str(Path.home() / ".ssh" / "id_rsa"))
+    ssh_key = os.path.expanduser(ssh_key)
+    paths_raw = prompt("Paths to backup (comma separated)", default="~/.ssh,~/Projects")
+    paths = normalize_paths(paths_raw)
+    time_raw = prompt("Backup time (format hh:mm AM/PM, e.g. 02:30 AM)")
+    parsed = parse_time_ampm(time_raw)
+    while not parsed:
+        print("Invalid time format. Use hh:mm AM/PM (e.g. 02:30 AM).")
+        time_raw = prompt("Backup time (format hh:mm AM/PM)")
+        parsed = parse_time_ampm(time_raw)
+    h24, mi, time_display = parsed
+    print("Frequency options:")
+    print("  1: daily")
+    print("  2: weekly")
+    print("  3: monthly")
+    freq_raw = prompt("Choose frequency (1/2/3)", default="1")
+    while freq_raw not in ("1", "2", "3"):
+        freq_raw = prompt("Choose frequency (1/2/3)")
+    freq = int(freq_raw)
+
+    cfg = existing or {}
+    cfg.update({
+        "user": user,
+        "host": host,
+        "ssh_key": ssh_key,
+        "paths": paths,
+        "time_24h": f"{h24:02d}:{mi:02d}",
+        "time_display": time_display,
+        "frequency": freq,
+        "backup_count": cfg.get("backup_count", 0),
+        "remote_dir": cfg.get("remote_dir", DEFAULT_REMOTE_DIR),
+    })
+
+    print()
+    print("=== Review configuration ===")
+    show_config(cfg)
+    if not confirm("Save this configuration? [y/N]: "):
+        print("Aborted.")
+        return
+    # basic validations
+    if not os.path.exists(ssh_key):
+        print(f"Warning: SSH key not found at {ssh_key} (saving anyway).")
+    missing = [p for p in paths if not os.path.exists(p)]
+    if missing:
+        print("Warning: these paths do not exist (saving anyway):")
+        for p in missing:
+            print(f"  - {p}")
+    save_config(cfg)
+    print(f"Configuration saved to {CONFIG_PATH}")
+    # install cron
+    if confirm("Install/update cron schedule now? [y/N]: "):
+        install_cron(cfg)
+    else:
+        print("Skipped cron install. Run 'backuppi schedule' later.")
+
+
+def ssh_base_cmd(cfg):
+    key = os.path.expanduser(cfg["ssh_key"])
+    return ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+            f"{cfg['user']}@{cfg['host']}"]
+
+
+def scp_base_args(cfg):
+    key = os.path.expanduser(cfg["ssh_key"])
+    return ["scp", "-i", key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+
+
+def remote_target(cfg):
+    return f"{cfg['user']}@{cfg['host']}"
+
+
+def check_scp():
+    if shutil.which("scp") is None:
+        print("Error: scp is not installed. Please install openssh-client.")
+        sys.exit(1)
+    if shutil.which("ssh") is None:
+        print("Error: ssh is not installed. Please install openssh-client.")
+        sys.exit(1)
+
+
+def best_compress_tool():
+    # Prefer zstd (fast+good) then xz (best ratio) then gzip
+    if shutil.which("zstd"):
+        return "zstd"
+    if shutil.which("xz"):
+        return "xz"
+    if shutil.which("gzip"):
+        return "gzip"
+    return None
+
+
+def compress_dir(src_dir, out_base):
+    tool = best_compress_tool()
+    if tool is None:
+        # fallback to python tarfile gzip
+        import tarfile
+        out = out_base + ".tar.gz"
+        with tarfile.open(out, "w:gz") as tar:
+            tar.add(src_dir, arcname=os.path.basename(src_dir))
+        return out
+    if tool == "zstd":
+        out = out_base + ".tar.zst"
+        # use tar + zstd
+        cmd = ["tar", "--zstd", "-cf", out, "-C", os.path.dirname(src_dir), os.path.basename(src_dir)]
+        # older tar may not support --zstd
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            # fallback to piping
+            tar_path = out_base + ".tar"
+            r2 = subprocess.run(["tar", "-cf", tar_path, "-C", os.path.dirname(src_dir), os.path.basename(src_dir)])
+            if r2.returncode != 0:
+                print("Error: failed to create tar archive.")
+                sys.exit(1)
+            r3 = subprocess.run(["zstd", "-T0", "-19", "-f", tar_path, "-o", out])
+            try:
+                os.remove(tar_path)
+            except OSError:
+                pass
+            if r3.returncode != 0:
+                print("Error: zstd compression failed.")
+                sys.exit(1)
+        return out
+    if tool == "xz":
+        out = out_base + ".tar.xz"
+        cmd = ["tar", "-cJf", out, "-C", os.path.dirname(src_dir), os.path.basename(src_dir)]
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            print("Error: xz compression failed.")
+            sys.exit(1)
+        return out
+    # gzip
+    out = out_base + ".tar.gz"
+    cmd = ["tar", "-czf", out, "-C", os.path.dirname(src_dir), os.path.basename(src_dir)]
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        print("Error: gzip compression failed.")
+        sys.exit(1)
+    return out
+
+def cmd_run(args):
+    cfg = require_config()
+    check_scp()
+    paths = cfg.get("paths", [])
+    if not paths:
+        print("No backup paths configured. Run: backuppi set-paths")
+        sys.exit(1)
+
+    # increment backup number atomically-ish
+    n = int(cfg.get("backup_count", 0)) + 1
+    now = datetime.now()
+    # filename-safe format (slashes/colons avoided for portability)
+    stamp = now.strftime("%d-%m-%Y-%H-%M")
+    backup_name = f"{APP_NAME}-{stamp}-{n}"
+    remote_dir = cfg.get("remote_dir", DEFAULT_REMOTE_DIR)
+
+    print(f"Starting backup: {backup_name}")
+    print(f"Paths: {', '.join(paths)}")
+
+    with tempfile.TemporaryDirectory(prefix="backuppi-") as tmp:
+        staging = Path(tmp) / backup_name
+        staging.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "name": backup_name,
+            "created_at": now.isoformat(),
+            "host": cfg.get("host"),
+            "user": cfg.get("user"),
+            "paths": [],
+        }
+        copied = 0
+        for p in paths:
+            src = Path(os.path.expanduser(p))
+            if not src.exists():
+                print(f"Warning: skipping missing path: {src}")
+                continue
+            # preserve relative-ish name under staging
+            # use a safe name derived from absolute path
+            safe = str(src).lstrip(os.sep).replace(os.sep, "__")
+            dest = staging / safe
+            if src.is_dir():
+                shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=False)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest, follow_symlinks=False)
+            manifest["paths"].append({"source": str(src), "stored_as": safe})
+            copied += 1
+        if copied == 0:
+            print("Error: nothing to backup (all paths missing).")
+            sys.exit(1)
+        with open(staging / "manifest.json", "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+
+        archive_base = os.path.join(tmp, backup_name)
+        print("Compressing...")
+        archive = compress_dir(str(staging), archive_base)
+        archive_name = os.path.basename(archive)
+        print(f"Archive: {archive_name} ({os.path.getsize(archive)} bytes)")
+
+        # ensure remote dir exists
+        print("Ensuring remote directory exists...")
+        mkdir_cmd = ssh_base_cmd(cfg) + [f"mkdir -p {sh_quote(remote_dir)}"]
+        r = subprocess.run(mkdir_cmd)
+        if r.returncode != 0:
+            print("Error: failed to create remote directory.")
+            sys.exit(1)
+
+        # upload
+        print("Uploading...")
+        target = f"{remote_target(cfg)}:{remote_dir.rstrip('/')}/{archive_name}"
+        scp_cmd = scp_base_args(cfg) + [archive, target]
+        r = subprocess.run(scp_cmd)
+        if r.returncode != 0:
+            print("Error: upload failed.")
+            sys.exit(1)
+
+    # update count only after success
+    cfg["backup_count"] = n
+    cfg["last_backup"] = {
+        "name": backup_name,
+        "archive": archive_name,
+        "timestamp": now.isoformat(),
+    }
+    save_config(cfg)
+    print(f"Backup completed: {archive_name}")
+    print(f"Remote: {remote_target(cfg)}:{remote_dir}/{archive_name}")
+
+
+def sh_quote(s):
+    # simple single-quote shell escaping
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def cmd_list(args):
+    cfg = require_config()
+    check_scp()
+    remote_dir = cfg.get("remote_dir", DEFAULT_REMOTE_DIR)
+    cmd = ssh_base_cmd(cfg) + [f"ls -1 {sh_quote(remote_dir)} 2>/dev/null || true"]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        print("Error: failed to list remote backups.")
+        if r.stderr:
+            print(r.stderr.strip())
+        sys.exit(1)
+    lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    backups = [l for l in lines if l.startswith(APP_NAME + "-") and (l.endswith('.tar.zst') or l.endswith('.tar.xz') or l.endswith('.tar.gz'))]
+    if not backups:
+        print("No backups found.")
+        return
+    # sort by name (contains timestamp/number) - best effort
+    backups.sort()
+    for b in backups:
+        print(b)
+
+
+def resolve_backup_names(cfg, names):
+    # fetch available list for validation / expansion
+    remote_dir = cfg.get("remote_dir", DEFAULT_REMOTE_DIR)
+    cmd = ssh_base_cmd(cfg) + [f"ls -1 {sh_quote(remote_dir)} 2>/dev/null || true"]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        print("Error: failed to list remote backups.")
+        sys.exit(1)
+    available = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    avail_set = set(available)
+    resolved = []
+    for name in names:
+        name = name.strip()
+        if not name:
+            continue
+        if name in avail_set:
+            resolved.append(name)
+            continue
+        # allow specifying without extension
+        matches = [a for a in available if a.startswith(name) and a[len(name):] in (".tar.zst", ".tar.xz", ".tar.gz", "")]
+        if len(matches) == 1:
+            resolved.append(matches[0])
+        elif len(matches) > 1:
+            print(f"Ambiguous backup name '{name}'. Matches:")
+            for m in matches:
+                print(f"  - {m}")
+            sys.exit(1)
+        else:
+            print(f"Backup not found: {name}")
+            sys.exit(1)
+    # de-dupe
+    seen = set()
+    out = []
+    for x in resolved:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+def extract_archive(archive_path, dest_dir):
+    os.makedirs(dest_dir, exist_ok=True)
+    if archive_path.endswith('.tar.zst'):
+        if shutil.which('zstd'):
+            # try tar --zstd first
+            r = subprocess.run(['tar', '--zstd', '-xf', archive_path, '-C', dest_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if r.returncode != 0:
+                # fallback: zstd -d | tar
+                p1 = subprocess.Popen(['zstd', '-d', '-c', archive_path], stdout=subprocess.PIPE)
+                p2 = subprocess.Popen(['tar', '-xf', '-', '-C', dest_dir], stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if p1.stdout:
+                    p1.stdout.close()
+                _, err = p2.communicate()
+                rc = p2.returncode
+                p1.wait()
+                if rc != 0:
+                    print(f"Error extracting {archive_path}: {err.decode().strip()}")
+                    return False
+            return True
+        else:
+            print("Error: zstd not installed; cannot extract .tar.zst")
+            return False
+    elif archive_path.endswith('.tar.xz'):
+        r = subprocess.run(['tar', '-xJf', archive_path, '-C', dest_dir])
+        return r.returncode == 0
+    elif archive_path.endswith('.tar.gz') or archive_path.endswith('.tgz'):
+        r = subprocess.run(['tar', '-xzf', archive_path, '-C', dest_dir])
+        return r.returncode == 0
+    else:
+        # try tar auto
+        r = subprocess.run(['tar', '-xf', archive_path, '-C', dest_dir])
+        return r.returncode == 0
+
+
+def cmd_dump(args):
+    cfg = require_config()
+    check_scp()
+    remote_dir = cfg.get("remote_dir", DEFAULT_REMOTE_DIR)
+    raw = args.names
+    if not raw:
+        print("Specify backup name(s) separated by ',', or 'all'. Use 'backuppi list' to see backups.")
+        sys.exit(1)
+    tokens = []
+    for part in raw:
+        tokens.extend([x.strip() for x in part.split(",") if x.strip()])
+    if len(tokens) == 1 and tokens[0].lower() == "all":
+        cmd = ssh_base_cmd(cfg) + [f"ls -1 {sh_quote(remote_dir)} 2>/dev/null || true"]
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            print("Error: failed to list remote backups.")
+            sys.exit(1)
+        available = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+        names = [l for l in available if l.startswith(APP_NAME + "-") and (l.endswith('.tar.zst') or l.endswith('.tar.xz') or l.endswith('.tar.gz'))]
+        if not names:
+            print("No backups found.")
+            return
+    else:
+        names = resolve_backup_names(cfg, tokens)
+
+    DUMP_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"Dump destination: {DUMP_DIR}")
+    for name in names:
+        print(f"Downloading {name}...")
+        remote_path = f"{remote_target(cfg)}:{remote_dir.rstrip('/')}/{name}"
+        local_archive = DUMP_DIR / name
+        r = subprocess.run(scp_base_args(cfg) + [remote_path, str(local_archive)])
+        if r.returncode != 0:
+            print(f"Error: failed to download {name}")
+            continue
+        folder_name = name
+        for ext in ('.tar.zst', '.tar.xz', '.tar.gz', '.tgz'):
+            if folder_name.endswith(ext):
+                folder_name = folder_name[: -len(ext)]
+                break
+        out_dir = DUMP_DIR / folder_name
+        if out_dir.exists():
+            i = 1
+            while (DUMP_DIR / f"{folder_name}-{i}").exists():
+                i += 1
+            out_dir = DUMP_DIR / f"{folder_name}-{i}"
+        print(f"Extracting to {out_dir}...")
+        with tempfile.TemporaryDirectory(prefix="backuppi-extract-", dir=str(DUMP_DIR)) as tmp_extract:
+            ok = extract_archive(str(local_archive), tmp_extract)
+            if not ok:
+                print(f"Failed to extract {name} (archive kept at {local_archive})")
+                continue
+            extracted = Path(tmp_extract) / folder_name
+            if not extracted.exists():
+                # fallback: if archive had a different top-level, move whatever was extracted
+                entries = list(Path(tmp_extract).iterdir())
+                if len(entries) == 1:
+                    extracted = entries[0]
+                else:
+                    extracted = Path(tmp_extract)
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    for e in entries:
+                        shutil.move(str(e), str(out_dir / e.name))
+                    try:
+                        local_archive.unlink()
+                    except OSError:
+                        pass
+                    print(f"Dumped: {out_dir}")
+                    continue
+            shutil.move(str(extracted), str(out_dir))
+        try:
+            local_archive.unlink()
+        except OSError:
+            pass
+        print(f"Dumped: {out_dir}")
+
+def cmd_show(args):
+    cfg = require_config()
+    show_config(cfg)
+
+
+def cmd_set_server(args):
+    cfg = require_config()
+    print("Update server settings (leave blank to keep current)")
+    user = prompt("Server username", default=cfg.get("user", ""))
+    host = prompt("Server IP/hostname", default=cfg.get("host", ""))
+    ssh_key = prompt("SSH key path", default=cfg.get("ssh_key", str(Path.home() / ".ssh/id_rsa")))
+    ssh_key = os.path.expanduser(ssh_key)
+    cfg["user"] = user
+    cfg["host"] = host
+    cfg["ssh_key"] = ssh_key
+    print()
+    show_config(cfg)
+    if not confirm("Save changes? [y/N]: "):
+        print("Aborted.")
+        return
+    if not os.path.exists(ssh_key):
+        print(f"Warning: SSH key not found at {ssh_key} (saving anyway).")
+    save_config(cfg)
+    print("Server settings updated.")
+
+
+def cmd_set_paths(args):
+    cfg = require_config()
+    current = ",".join(cfg.get("paths", []))
+    paths_raw = prompt("Paths to backup (comma separated)", default=current)
+    paths = normalize_paths(paths_raw)
+    cfg["paths"] = paths
+    save_config(cfg)
+    print("Paths updated.")
+    missing = [p for p in paths if not os.path.exists(p)]
+    if missing:
+        print("Warning: missing paths:")
+        for p in missing:
+            print(f"  - {p}")
+
+
+def cmd_set_schedule(args):
+    cfg = require_config()
+    time_raw = prompt("Backup time (format hh:mm AM/PM)", default=cfg.get("time_display", "02:00 AM"))
+    parsed = parse_time_ampm(time_raw)
+    while not parsed:
+        print("Invalid time format. Use hh:mm AM/PM (e.g. 02:30 AM).")
+        time_raw = prompt("Backup time (format hh:mm AM/PM)")
+        parsed = parse_time_ampm(time_raw)
+    h24, mi, time_display = parsed
+    print("Frequency options: 1: daily, 2: weekly, 3: monthly")
+    freq_default = str(cfg.get("frequency", 1))
+    freq_raw = prompt("Choose frequency (1/2/3)", default=freq_default)
+    while freq_raw not in ("1", "2", "3"):
+        freq_raw = prompt("Choose frequency (1/2/3)")
+    cfg["time_24h"] = f"{h24:02d}:{mi:02d}"
+    cfg["time_display"] = time_display
+    cfg["frequency"] = int(freq_raw)
+    save_config(cfg)
+    print("Schedule updated.")
+    if confirm("Install/update cron schedule now? [y/N]: "):
+        install_cron(cfg)
+
+
+def cron_line(cfg):
+    # use current python and script path
+    script = os.path.realpath(sys.argv[0])
+    if not os.path.exists(script):
+        script = shutil.which(APP_NAME) or script
+    h24, mi = cfg.get("time_24h", "02:00").split(":")
+    mi = int(mi)
+    h24 = int(h24)
+    freq = int(cfg.get("frequency", 1))
+    if freq == 1:
+        sched = f"{mi} {h24} * * *"
+    elif freq == 2:
+        sched = f"{mi} {h24} * * 0"  # weekly on Sunday
+    else:
+        sched = f"{mi} {h24} 1 * *"   # monthly on 1st
+    cmd = f"{sched} {sh_quote(sys.executable)} {sh_quote(script)} run --cron >> {sh_quote(str(CONFIG_DIR / 'backuppi.log'))} 2>&1"
+    return cmd
+
+
+def install_cron(cfg):
+    line = cron_line(cfg)
+    marker = "# backuppi"
+    try:
+        r = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        existing = r.stdout if r.returncode == 0 else ""
+    except FileNotFoundError:
+        print("Error: crontab not found. Install cron or schedule manually.")
+        print("Cron line:")
+        print(line + " " + marker)
+        return
+    new_lines = []
+    for l in existing.splitlines():
+        if marker in l or ("backuppi" in l and " run " in l):
+            continue
+        new_lines.append(l)
+    new_lines.append(line + " " + marker)
+    new_cron = "\n".join([l for l in new_lines if l.strip()]) + "\n"
+    p = subprocess.run(["crontab", "-"], input=new_cron, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        print("Error: failed to install cron job.")
+        if p.stderr:
+            print(p.stderr.strip())
+        print("Manual cron line:")
+        print(line + " " + marker)
+        return
+    print("Cron schedule installed:")
+    print(line)
+
+
+def cmd_schedule(args):
+    cfg = require_config()
+    install_cron(cfg)
+
+
+def cmd_test(args):
+    cfg = require_config()
+    check_scp()
+    print(f"Testing SSH connection to {cfg['user']}@{cfg['host']}...")
+    r = subprocess.run(ssh_base_cmd(cfg) + ["echo", "ok"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode == 0:
+        print("SSH connection: OK")
+    else:
+        print("SSH connection: FAILED")
+        if r.stderr.strip():
+            print(r.stderr.strip())
+        sys.exit(1)
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="backuppi", description="Simple SSH backup CLI (backuppi)")
+    sub = p.add_subparsers(dest="command")
+
+    sp = sub.add_parser("init", help="Configure backuppi (first-time setup)")
+    sp.add_argument("--force", action="store_true", help="Reconfigure even if config exists")
+    sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("run", help="Run a backup now")
+    sp.add_argument("--cron", action="store_true", help="Indicate run is from cron (less interactive)")
+    sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("list", help="List backups on the server")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("dump", help="Download and decompress backup(s) to ~/backuppi-dumped")
+    sp.add_argument("names", nargs="+", help="Backup name(s) separated by comma, or 'all'")
+    sp.set_defaults(func=cmd_dump)
+
+    sp = sub.add_parser("show", help="Show current configuration")
+    sp.set_defaults(func=cmd_show)
+
+    sp = sub.add_parser("set-server", help="Change server user/IP and SSH key")
+    sp.set_defaults(func=cmd_set_server)
+
+    sp = sub.add_parser("set-paths", help="Change backup paths")
+    sp.set_defaults(func=cmd_set_paths)
+
+    sp = sub.add_parser("set-schedule", help="Change backup time/frequency")
+    sp.set_defaults(func=cmd_set_schedule)
+
+    sp = sub.add_parser("schedule", help="Install/update cron job from config")
+    sp.set_defaults(func=cmd_schedule)
+
+    sp = sub.add_parser("test", help="Test SSH connection")
+    sp.set_defaults(func=cmd_test)
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if not args.command:
+        # friendly default: if no config, init; else show help+config hint
+        cfg = load_config()
+        if not cfg:
+            cmd_init(argparse.Namespace(force=False))
+            return
+        parser.print_help()
+        print()
+        show_config(cfg)
+        return
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
