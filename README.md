@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # backuppi
 
 Simple CLI backup tool over SSH/SCP.
@@ -60,3 +61,6 @@ backuppi dump all
 ```
 
 Dumped backups are decompressed into `~/backuppi-dumped/`.
+=======
+# backuppi
+>>>>>>> 7f659a2c20dd95b10ecf39e59a088e574ebe7e7b
