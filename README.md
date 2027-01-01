@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # backuppi
 
 Simple CLI backup tool over SSH/SCP.
@@ -39,6 +38,7 @@ Then it shows the config for confirmation, saves it to `~/.config/backuppi/confi
 - `backuppi list` - list backups stored on server
 - `backuppi dump <name[,name2]|all>` - download & decompress backup(s) to `~/backuppi-dumped`
 - `backuppi set-server` - change username/IP and SSH key
+- `backuppi set-key` - change SSH key path (`.pem`/private key, permissions verified)
 - `backuppi set-paths` - change backup paths
 - `backuppi set-schedule` - change time/frequency
 - `backuppi schedule` - install/update cron job from config
@@ -56,11 +56,8 @@ Each backup is named:
 
 ```bash
 backuppi list
-backuppi dump backuppi-28-12-2026-02:30-1.tar.zst
+backuppi dump backuppi-28-12-2026-02-30-1.tar.zst
 backuppi dump all
 ```
 
 Dumped backups are decompressed into `~/backuppi-dumped/`.
-=======
-# backuppi
->>>>>>> 7f659a2c20dd95b10ecf39e59a088e574ebe7e7b
