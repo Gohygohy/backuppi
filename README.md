@@ -23,7 +23,7 @@ backuppi init
 
 It will ask for:
 - server username and IP/hostname
-- SSH key path
+- SSH key path (`.pem` or private key; permissions are verified before accepting)
 - backup paths (comma-separated, e.g. `~/.ssh,~/Projects`)
 - backup time (`hh:mm AM/PM`)
 - frequency (`1: daily`, `2: weekly`, `3: monthly`)

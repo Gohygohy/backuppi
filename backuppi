@@ -91,6 +91,56 @@ def confirm(prompt_text="Confirm? [y/N]: "):
     return ans in ("y", "yes")
 
 
+def sh_quote(s):
+    # simple single-quote shell escaping
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def check_key_permissions(path):
+    """Return (ok, message). Accepts 600/400; rejects overly open perms."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return False, f"SSH key not found: {path}"
+    except OSError as e:
+        return False, f"Cannot stat SSH key: {e}"
+    if not os.path.isfile(path):
+        return False, f"SSH key is not a file: {path}"
+    mode = st.st_mode & 0o777
+    if mode & 0o077:
+        return False, f"SSH key permissions are too open ({oct(mode)}). Run: chmod 600 {sh_quote(path)}"
+    if mode not in (0o600, 0o400):
+        return True, f"SSH key permissions are {oct(mode)} (accepted)."
+    return True, "SSH key permissions OK."
+
+
+def prompt_ssh_key(default=None):
+    while True:
+        key = prompt("SSH key path (.pem/private key)", default=default)
+        key = os.path.expanduser(key)
+        ok, msg = check_key_permissions(key)
+        print(msg)
+        if ok:
+            return key
+        if "too open" in msg.lower():
+            if confirm("Fix permissions to 600 now? [y/N]: "):
+                try:
+                    os.chmod(key, 0o600)
+                    ok2, msg2 = check_key_permissions(key)
+                    print(msg2)
+                    if ok2:
+                        return key
+                except OSError as e:
+                    print(f"Failed to chmod: {e}")
+        choice = input("Enter a different key path (or press Enter to retry, or type 'use' to accept anyway): ").strip()
+        if choice.lower() == "use":
+            return key
+        if choice:
+            default = os.path.expanduser(choice)
+        else:
+            default = key
+
+
 def show_config(cfg):
     print("Current configuration:")
     print(f"  Server user : {cfg.get('user','')}")
@@ -114,8 +164,7 @@ def cmd_init(args):
     print("=== backuppi setup ===")
     user = prompt("Server username")
     host = prompt("Server IP/hostname")
-    ssh_key = prompt("SSH key path", default=str(Path.home() / ".ssh" / "id_rsa"))
-    ssh_key = os.path.expanduser(ssh_key)
+    ssh_key = prompt_ssh_key(default=str(Path.home() / ".ssh" / "id_rsa"))
     paths_raw = prompt("Paths to backup (comma separated)", default="~/.ssh,~/Projects")
     paths = normalize_paths(paths_raw)
     time_raw = prompt("Backup time (format hh:mm AM/PM, e.g. 02:30 AM)")
@@ -154,8 +203,9 @@ def cmd_init(args):
         print("Aborted.")
         return
     # basic validations
-    if not os.path.exists(ssh_key):
-        print(f"Warning: SSH key not found at {ssh_key} (saving anyway).")
+    ok, msg = check_key_permissions(ssh_key)
+    if not ok:
+        print(f"Warning: {msg} (saving anyway).")
     missing = [p for p in paths if not os.path.exists(p)]
     if missing:
         print("Warning: these paths do not exist (saving anyway):")
@@ -340,10 +390,6 @@ def cmd_run(args):
     print(f"Remote: {remote_target(cfg)}:{remote_dir}/{archive_name}")
 
 
-def sh_quote(s):
-    # simple single-quote shell escaping
-    return "'" + s.replace("'", "'\"'\"'") + "'"
-
 
 def cmd_list(args):
     cfg = require_config()
@@ -526,8 +572,7 @@ def cmd_set_server(args):
     print("Update server settings (leave blank to keep current)")
     user = prompt("Server username", default=cfg.get("user", ""))
     host = prompt("Server IP/hostname", default=cfg.get("host", ""))
-    ssh_key = prompt("SSH key path", default=cfg.get("ssh_key", str(Path.home() / ".ssh/id_rsa")))
-    ssh_key = os.path.expanduser(ssh_key)
+    ssh_key = prompt_ssh_key(default=cfg.get("ssh_key", str(Path.home() / ".ssh/id_rsa")))
     cfg["user"] = user
     cfg["host"] = host
     cfg["ssh_key"] = ssh_key
@@ -536,10 +581,23 @@ def cmd_set_server(args):
     if not confirm("Save changes? [y/N]: "):
         print("Aborted.")
         return
-    if not os.path.exists(ssh_key):
-        print(f"Warning: SSH key not found at {ssh_key} (saving anyway).")
+    ok, msg = check_key_permissions(ssh_key)
+    if not ok:
+        print(f"Warning: {msg} (saving anyway).")
     save_config(cfg)
     print("Server settings updated.")
+
+
+def cmd_set_key(args):
+    cfg = require_config()
+    ssh_key = prompt_ssh_key(default=cfg.get("ssh_key", str(Path.home() / ".ssh/id_rsa")))
+    cfg["ssh_key"] = ssh_key
+    show_config(cfg)
+    if not confirm("Save this SSH key? [y/N]: "):
+        print("Aborted.")
+        return
+    save_config(cfg)
+    print("SSH key updated.")
 
 
 def cmd_set_paths(args):
@@ -671,6 +729,9 @@ def build_parser():
 
     sp = sub.add_parser("set-server", help="Change server user/IP and SSH key")
     sp.set_defaults(func=cmd_set_server)
+
+    sp = sub.add_parser("set-key", help="Change SSH key path (.pem/private key)")
+    sp.set_defaults(func=cmd_set_key)
 
     sp = sub.add_parser("set-paths", help="Change backup paths")
     sp.set_defaults(func=cmd_set_paths)
