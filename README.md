@@ -24,7 +24,7 @@ It will ask for:
 - server username and IP/hostname
 - SSH key path (`.pem` or private key; permissions are verified before accepting)
 - backup paths (comma-separated, e.g. `~/.ssh,~/Projects`)
-- backup time (`hh:mm AM/PM`)
+- backup time (taken automatically from the system clock)
 - frequency (`1: daily`, `2: weekly`, `3: monthly`)
 
 Then it shows the config for confirmation, saves it to `~/.config/backuppi/config.json`, and can install a cron job.

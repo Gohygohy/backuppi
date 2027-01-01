@@ -71,6 +71,14 @@ def freq_label(freq):
     return {1: "daily", 2: "weekly", 3: "monthly"}.get(freq, str(freq))
 
 
+def system_time():
+    now = datetime.now()
+    h24, mi = now.hour, now.minute
+    ap = "AM" if h24 < 12 else "PM"
+    h12 = h24 % 12 or 12
+    return f"{h24:02d}:{mi:02d}", f"{h12:02d}:{mi:02d} {ap}"
+
+
 def normalize_paths(raw):
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     out = []
@@ -167,13 +175,8 @@ def cmd_init(args):
     ssh_key = prompt_ssh_key(default=str(Path.home() / ".ssh" / "id_rsa"))
     paths_raw = prompt("Paths to backup (comma separated)", default="~/.ssh,~/Projects")
     paths = normalize_paths(paths_raw)
-    time_raw = prompt("Backup time (format hh:mm AM/PM, e.g. 02:30 AM)")
-    parsed = parse_time_ampm(time_raw)
-    while not parsed:
-        print("Invalid time format. Use hh:mm AM/PM (e.g. 02:30 AM).")
-        time_raw = prompt("Backup time (format hh:mm AM/PM)")
-        parsed = parse_time_ampm(time_raw)
-    h24, mi, time_display = parsed
+    time_24h, time_display = system_time()
+    print(f"Backup time (from system clock): {time_display}")
     print("Frequency options:")
     print("  1: daily")
     print("  2: weekly")
@@ -189,7 +192,7 @@ def cmd_init(args):
         "host": host,
         "ssh_key": ssh_key,
         "paths": paths,
-        "time_24h": f"{h24:02d}:{mi:02d}",
+        "time_24h": time_24h,
         "time_display": time_display,
         "frequency": freq,
         "backup_count": cfg.get("backup_count", 0),
@@ -617,19 +620,14 @@ def cmd_set_paths(args):
 
 def cmd_set_schedule(args):
     cfg = require_config()
-    time_raw = prompt("Backup time (format hh:mm AM/PM)", default=cfg.get("time_display", "02:00 AM"))
-    parsed = parse_time_ampm(time_raw)
-    while not parsed:
-        print("Invalid time format. Use hh:mm AM/PM (e.g. 02:30 AM).")
-        time_raw = prompt("Backup time (format hh:mm AM/PM)")
-        parsed = parse_time_ampm(time_raw)
-    h24, mi, time_display = parsed
+    time_24h, time_display = system_time()
+    print(f"Backup time (from system clock): {time_display}")
     print("Frequency options: 1: daily, 2: weekly, 3: monthly")
     freq_default = str(cfg.get("frequency", 1))
     freq_raw = prompt("Choose frequency (1/2/3)", default=freq_default)
     while freq_raw not in ("1", "2", "3"):
         freq_raw = prompt("Choose frequency (1/2/3)")
-    cfg["time_24h"] = f"{h24:02d}:{mi:02d}"
+    cfg["time_24h"] = time_24h
     cfg["time_display"] = time_display
     cfg["frequency"] = int(freq_raw)
     save_config(cfg)
